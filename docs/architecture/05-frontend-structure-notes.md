@@ -12,6 +12,12 @@ State placement decisions:
 - form state: page editor validation via `useActionState`
 - client state: kept intentionally minimal
 
+Where these show up in code:
+- URL state: `src/app/search/page.tsx` reads the query; dynamic segments `[spaceSlug]` and `[pageSlug]` identify the route.
+- Form state: `src/components/app/page-editor-form.tsx:24-25` binds `upsertPageAction` with `useActionState`; field errors come back as `PageEditorFormState` (`src/modules/knowledge-base/schemas.ts:31-35`).
+- Permission results: `getPageDetail` returns `canEdit`, `canRequestReview`, `canPublish`, `canComment` (`src/modules/knowledge-base/service.ts:207-212`) for the page view to consume.
+- Actor switching: `src/components/app/actor-switcher.tsx` posts to `switchActorAction` (`src/app/actions.ts:27-34`), which sets the `kb-actor-id` cookie and redirects to the form's `redirectTo` value without checking that it is a local path.
+
 Guardrails:
 - routes should not perform direct business orchestration
 - page forms submit to server actions, not client-side fetch wrappers

@@ -12,7 +12,7 @@ A strong solution keeps visibility in the query predicate and also sanitizes nes
 
 The correct fix has three layers. First, `pageEditorSchema.parse` protects every service caller. Second, the preflight policy check provides a fast, user-friendly authorization decision. Third, the transaction re-reads the explicit page and verifies its stored `spaceId` before writing. Removing the third layer leaves a time-of-check/time-of-use gap. Removing the first lets direct callers bypass the form's assumptions. Moving only tags into a transaction is insufficient if page and revision writes happen elsewhere.
 
-For reads, the predicate is built from page status and membership. It is applied in Prisma `where` clauses before limits; the service still calls `canReadPage` when a projection is assembled, which makes the policy explicit at the boundary. The overview copies the space object with a filtered `pages` property, preserving useful space metadata without returning the raw relation. Reviewers should ask for evidence of each consumer, not accept a fix that only changes the homepage.
+For reads, the predicate is built from page status and membership. It is applied in Prisma `where` clauses before limits; the service still calls `canReadPage` when a projection is assembled, which makes the policy explicit at the boundary. One consumer does not get this right: `searchPages` spreads `...pageVisibility` into its `where` and then sets its own `OR` for the text match (`src/modules/knowledge-base/queries.ts:321-338`). Both use the key `OR`, so the text-match array replaces the visibility array; for a non-admin only the space-membership filter survives, and the `take: 20` limit (line 352) is applied to drafts and published pages alike. `getSearchResults` then filters with `canReadPage` (`src/modules/knowledge-base/service.ts:273-282`), so drafts do not leak — but a viewer can receive fewer than 20 visible results even when more exist. The regression test "filters drafts before a read projection takes its limit" (`src/modules/knowledge-base/service.regressions.test.ts:11-19`) checks `visiblePageWhere` itself, not its use here. The fix is to combine them with `AND: [pageVisibility, { OR: [...] }]`. The overview copies the space object with a filtered `pages` property, preserving useful space metadata without returning the raw relation. Reviewers should ask for evidence of each consumer, not accept a fix that only changes the homepage.
 
 Review question: which invariant would fail if `Tag.upsert` were replaced by `findFirst` followed by `create`? Under concurrent writers, duplicate creation could race; the compound unique key and upsert make the intended invariant enforceable.
 
@@ -36,3 +36,37 @@ expect(tx.tag.upsert).not.toHaveBeenCalled();
 ```
 
 Both are green. Only the second can go red when the product breaks. When you review a test, ask what change to production code would make it fail - if you cannot name one, the test is decoration.
+
+## Senior-review findings outside the fixed paths
+
+Found by reading the code during the documentation refinement; none were executed.
+
+1. **Search drops its visibility clause** — see the solution notes above
+   (`src/modules/knowledge-base/queries.ts:321-338`).
+2. **Editing a published page unpublishes it.** `savePage` sets `status` to DRAFT whenever the
+   current status is PUBLISHED (`src/modules/knowledge-base/service.ts:438`). Viewers can read only
+   PUBLISHED pages (`src/modules/knowledge-base/policies.ts:52`), so a contributor's typo fix makes
+   live documentation disappear for every viewer until a space admin republishes it. A safer model
+   keeps the published revision readable while a draft revision is in progress.
+3. **Publishing does not require a review.** `canPublishPage` allows any workspace ADMIN, or a
+   SPACE_ADMIN on any non-archived page, regardless of status (`policies.ts:31-37`), so a DRAFT can
+   be published directly and the review queue is optional.
+4. **Publish snapshots stale content.** `publishPage` reads the page outside its transaction
+   (`service.ts:549`) and writes `page.title/summary/content` and `nextVersion` from that read into
+   the revision (`:568-593`). A save that lands between the read and the transaction makes the
+   PUBLISHED revision differ from the row, or collides on `@@unique([pageId, versionNumber])`
+   (`prisma/schema.prisma:120`).
+5. **Content can change under review.** Editing an IN_REVIEW page keeps it IN_REVIEW
+   (`service.ts:438` only rewrites PUBLISHED), so a reviewer may approve text that changed after the
+   request.
+6. **Activity leaks published-page titles across spaces.** In `listRecentActivity` the page branch
+   uses `visiblePageWhere`, whose first alternative is `{ status: PUBLISHED }` with no space filter
+   (`queries.ts:20-39`, `:203-212`), so a member of one space sees activity descriptions for published
+   pages in spaces they do not belong to.
+7. **Identity defaults and redirects.** With no `kb-actor-id` cookie, `getCurrentActor` picks the
+   earliest-created user and sets the cookie (`src/modules/auth/session.ts:33-56`). The actor
+   switcher redirects to a form-supplied `redirectTo` without checking it is a local path
+   (`src/app/actions.ts:29-33`); the other actions do the same with `returnPath`.
+8. **Duplicate review requests.** `requestReview` checks `canRequestReview` (status DRAFT) before its
+   transaction (`service.ts:499-514`); two quick submissions can both pass and create two PENDING
+   requests.
